@@ -18,18 +18,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 FROM base AS builder
 
-RUN apt-get update\
-    && rm -rf /var/lib/apt/lists \
-    && apt-get install -y --no-install-recommends  \
-    ca-certificates \
-    netbase \
-    tzdata \
-    curl \
-    build-essential \
-    git \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        netbase \
+        tzdata \
+        curl \
+        build-essential \
+        git \
     && curl -sSL https://install.python-poetry.org | python - \
     && apt-get purge -y --auto-remove curl build-essential git \
-    && apt-get dist-clean \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY poetry.lock pyproject.toml ./
 
@@ -50,10 +50,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/venv/bin:$PATH" \
     PYTHONPATH=$WORKDIR
 
+RUN mkdir /venv && \
+    chown -R appuser:appuser $WORKDIR /venv
+
 COPY --from=builder /venv /venv
 COPY ./app ./app
-
-RUN chown -R appuser:appuser $WORKDIR /venv
 
 USER appuser
 

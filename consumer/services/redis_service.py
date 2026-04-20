@@ -1,3 +1,4 @@
+import asyncio
 import json
 from redis.asyncio import Redis
 from consumer.conf import logger, settings
@@ -14,6 +15,10 @@ def _norm(v):
 class RedisService:
     def __init__(self):
         self.client = None
+
+    @staticmethod
+    def _key(task_id: str) -> str:
+        return f"task:{task_id}"
 
     @staticmethod
     def _channel(task_id: str) -> str:
@@ -45,9 +50,9 @@ class RedisService:
         if not safe:
             return
 
-        await self.client.hset(task_id, mapping=safe)
-
         channel = self._channel(task_id)
+
+        await self.client.hmset(name=self._key(task_id), mapping=safe)
 
         await self.client.publish(channel, json.dumps(safe))
 
@@ -56,7 +61,7 @@ class RedisService:
     async def get_task_status(self, task_id: str) -> dict:
         if not self.client:
             raise RuntimeError("Redis client not initialized")
-        return await self.client.hgetall(task_id)
+        return await self.client.hgetall(self._key(task_id))
 
     async def task_exists(self, task_id: str) -> bool:
         if not self.client:
@@ -71,8 +76,50 @@ class RedisService:
         pending_tasks = []
 
         for key in keys:
-            data = await self.client.hgetall(key)
+            data = await self.client.hgetall(self._key(key))
             if data.get("pending_kafka") == "True" or data.get("pending_kafka") is True:
                 pending_tasks.append((key, data))
 
         return pending_tasks
+
+    async def wait_cancel_event(self, task_id: str, cancel_event: asyncio.Event) -> None:
+        """
+        Подписывается на канал task_update:{task_id} и ставит cancel_event,
+        когда приходит cancel_requested / cancelled или cancel_requested=true.
+        """
+        if not self.client:
+            raise RuntimeError("Redis client not initialized")
+
+        channel = self._channel(task_id)
+        pubsub = self.client.pubsub()
+
+        try:
+            await pubsub.subscribe(channel)
+
+            async for msg in pubsub.listen():
+                if msg.get("type") != "message":
+                    continue
+
+                data = msg.get("data")
+                if not data:
+                    continue
+
+                try:
+                    payload = json.loads(data)
+                except Exception:
+                    payload = {}
+
+                raw_status = str(payload.get("status", "")).lower()
+
+                if raw_status in ("cancel_requested", "cancelled"):
+                    cancel_event.set()
+                    return
+        finally:
+            try:
+                await pubsub.unsubscribe(channel)
+            except Exception:
+                pass
+            try:
+                await pubsub.close()
+            except Exception:
+                pass

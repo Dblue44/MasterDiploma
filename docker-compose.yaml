@@ -15,9 +15,7 @@ services:
       - results_data:/backend/results
 
   consumer:
-    build:
-      context: .
-      dockerfile: Dockerfile_consumer
+    image: dstakheev/dstakheev/master-diploma-consumer:1.0.0
     depends_on:
       triton:
         condition: service_healthy

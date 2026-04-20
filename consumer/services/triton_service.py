@@ -53,42 +53,46 @@ class TritonService:
                 infer_input.set_data_from_numpy(batch)
                 infer_output = InferRequestedOutput(name="OUTPUT__0")
 
-                ctx = await self.tritonClient.async_infer(
-                    model_name=model_name,
-                    inputs=[infer_input],
-                    outputs=[infer_output],
-                    model_version=model_version,
-                    request_id=request_id,
+                if cancel_event.is_set():
+                    return True, None
+
+                infer_task = asyncio.create_task(
+                    self.tritonClient.infer(
+                        model_name=model_name,
+                        inputs=[infer_input],
+                        outputs=[infer_output],
+                        model_version=model_version,
+                        request_id=request_id,
+                    )
                 )
 
                 if cancel_event is None:
-                    resp = await ctx.get_result()
+                    resp = await infer_task
                     return True, resp.as_numpy("OUTPUT__0")
 
-                get_result_task = asyncio.create_task(ctx.get_result())
                 cancel_task = asyncio.create_task(cancel_event.wait())
 
                 done, pending = await asyncio.wait(
-                    {get_result_task, cancel_task},
+                    {infer_task, cancel_task},
                     return_when=asyncio.FIRST_COMPLETED
                 )
 
                 if cancel_task in done:
+                    infer_task.cancel()
                     try:
-                        ctx.cancel()
+                        await infer_task
+                    except asyncio.CancelledError:
+                        pass
+                    except grpc.aio.AioRpcError as e:
+                        logger.warning(f"[Triton] infer cancelled (AioRpcError): {e}")
                     except Exception as e:
-                        logger.warning(f"[Triton] ctx.cancel() raised: {e}")
+                        logger.warning(f"[Triton] infer cancelled (err): {e}")
 
-                    try:
-                        await get_result_task
-                    except (grpc.aio.AioRpcError, asyncio.CancelledError, InferenceServerException) as e:
-                        logger.warning(f"[Triton] get_result_task raised: {e}")
-                    except Exception as e:
-                        logger.warning(f"[Triton] get_result_task raised: {e}")
+                    return True, None
 
-                if get_result_task in done:
+                if infer_task in done:
                     try:
-                        resp = get_result_task.result()
+                        resp = infer_task.result()
                         return True, resp.as_numpy("OUTPUT__0")
                     finally:
                         if not cancel_task.done():

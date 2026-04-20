@@ -9,7 +9,7 @@ class Settings(BaseSettings):
 
     # Triton
     TRITON_SERVER_HOST: str = 'localhost'
-    TRITON_SERVER_PORT: int = 8100
+    TRITON_SERVER_PORT: int = 8101
     TRITON_SERVER_URL: str = f"{TRITON_SERVER_HOST}:{TRITON_SERVER_PORT}"
     TRITON_BATCH_SIZE: int = 1
     TRITON_OVERLAP_SIZE: int = 32
@@ -23,8 +23,8 @@ class Settings(BaseSettings):
     # Kafka
     KAFKA_TOPIC: str = "photo-tasks"
     KAFKA_BOOTSTRAP_SERVERS: str = "localhost:9092"
-    UPLOAD_DIR: Path = Path("uploads")
-    RESULT_DIR: Path = Path("results")
+    UPLOAD_DIR: Path = Path(r"C:\Users\stakh\PycharmProjects\MasterDiploma\app\uploads")
+    RESULT_DIR: Path = Path(r"C:\Users\stakh\PycharmProjects\MasterDiploma\app\results")
     KAFKA_CONNECTION_DELAY: int = 60
 
     UPLOAD_DIR.mkdir(exist_ok=True)

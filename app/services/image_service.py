@@ -5,7 +5,6 @@ import mimetypes
 import tempfile
 import zipfile
 from datetime import datetime, timezone
-from io import BytesIO
 from pathlib import Path
 from typing import List
 
@@ -17,11 +16,12 @@ from starlette.background import BackgroundTask
 
 from app.core import settings
 from app.logger import logger
-from app.models import UploadResponse, PhotoTask
+from app.models import UploadResponse, PhotoTask, StatusResponse
 from .kafka_service import KafkaService
 from .redis_service import RedisService
-from .helper import get_filename_by_task_id
+from .helper import get_filename_by_task_id, get_original_filename_by_task_id
 from app.utils import TaskStatus
+
 
 def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -43,9 +43,9 @@ class ImageService:
             raise HTTPException(status_code=400, detail="Invalid image file")
         height, width = img.shape[:2]
 
-        if width > 1080 or height > 920:
-            logger.warning("Image size too large")
-            raise HTTPException(status_code=400, detail="Image dimensions too large")
+        # if width > 1080 or height > 920:
+        #     logger.warning("Image size too large")
+        #     raise HTTPException(status_code=400, detail="Image dimensions too large")
 
         task_id = str(uuid.uuid4())
         filename = f"{task_id}_{file.filename}"
@@ -60,7 +60,7 @@ class ImageService:
 
         try:
             logger.info(f"Trying to send task {task_id} to Kafka")
-            await self.kafka.send_task(settings.KAFKA_TOPIC, task.model_dump())
+            #await self.kafka.send_task(settings.KAFKA_TOPIC, task.model_dump())
             logger.info(f"Task {task_id} successfully sent to Kafka")
             await self.redis.set_task_status(task_id, {"status": TaskStatus.QUEUED.value, "started_at": _now_ms()})
         except Exception as e:
@@ -71,17 +71,39 @@ class ImageService:
                 "error": str(e)
             })
 
-        return UploadResponse(guid=task_id, name=file.filename, status=TaskStatus.QUEUED.value, upscale=f"x{scale}")
+        return UploadResponse(guid=task_id, name=file.filename, status=TaskStatus.QUEUED.value, upscale=str(scale))
 
     async def get_status(self, task_id: str) -> dict:
         logger.debug(f"Getting status for task: {task_id}")
         if not await self.redis.task_exists(task_id):
             logger.warning(f"Task not found: {task_id}")
             raise HTTPException(status_code=404, detail="Task not found")
-        return await self.redis.get_task_status(task_id)
+        return await self.redis.get_task(task_id)
+
+    async def cancel_tasks(self, task_ids: list[str]) -> StatusResponse:
+        for task_id in task_ids:
+            await self.redis.set_task_status(task_id, {
+                "status": TaskStatus.CANCELLED.value,
+            })
+        return StatusResponse(status=TaskStatus.CANCELLED)
+
+    async def get_tasks(self, task_ids: list[str]) -> list[dict[str, str]]:
+        result: list[dict[str, str]] = []
+
+        for task_id in task_ids:
+            if not await self.redis.task_exists(task_id):
+                logger.warning(f"Task not found in Redis: {task_id}")
+                continue
+
+            task_data = await self.redis.get_task(task_id)
+            status = task_data.get("status", TaskStatus.QUEUED.value)
+
+            result.append({task_id: status})
+
+        return result
 
     @staticmethod
-    async def download_images(self, guids: List[str]) -> FileResponse:
+    async def download_images(guids: List[str]) -> FileResponse:
         """
         Проверяет существование всех файлов по GUID'ам, упаковывает их в ZIP и возвращает архив.
         Если какого-то файла нет — 404 с перечислением отсутствующих GUID.
@@ -141,7 +163,7 @@ class ImageService:
             raise
 
     @staticmethod
-    async def download_image(self, guid: str) -> FileResponse:
+    async def download_image(guid: str) -> FileResponse:
         """
         Ищет в settings.RESULT_DIR файл, соответствующий GUID (через get_filename_by_task_id),
         и отдает его как файл (image/*).
@@ -164,6 +186,29 @@ class ImageService:
         return FileResponse(
             path=str(file_path),
             filename=f"x2{filename.replace(f"{guid}", "")}",
+            media_type=mime
+        )
+
+    @staticmethod
+    async def download_original_image(guid: str) -> FileResponse:
+        logger.debug(f"[DownloadOriginal] Single image by task_id={guid}")
+
+        filename = get_original_filename_by_task_id(guid)
+        if not filename:
+            logger.warning(f"[Download] Result not found for task {guid}")
+            raise HTTPException(status_code=404, detail="Result not found")
+
+        file_path = settings.UPLOAD_DIR / filename
+        if not file_path.exists():
+            logger.warning(f"[DownloadOriginal] File missing on disk: {file_path}")
+            raise HTTPException(status_code=404, detail="File not found")
+
+        mime, _ = mimetypes.guess_type(str(file_path))
+        mime = mime or "application/octet-stream"
+
+        return FileResponse(
+            path=str(file_path),
+            filename=f"{filename.replace(f"{guid}", "low")}",
             media_type=mime
         )
 

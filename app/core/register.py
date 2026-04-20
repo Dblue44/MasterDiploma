@@ -17,9 +17,9 @@ async def lifespan(app: FastAPI) -> typing.AsyncGenerator[None, None]:
     redis_service = RedisService()
 
     await redis_service.start()
-    await kafka_service.start()
-    if not kafka_service.connected:
-       asyncio.create_task(kafka_service.try_reconnect_loop())
+    #await kafka_service.start()
+    #if not kafka_service.connected:
+    #   asyncio.create_task(kafka_service.try_reconnect_loop())
 
     image_service = ImageService(kafka_service, redis_service)
     socket_manager = ConnectionManager()

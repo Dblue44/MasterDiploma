@@ -2,11 +2,10 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Tuple
+from typing import Tuple
 import torch
 import cv2
 import numpy as np
-import random
 from aiokafka.errors import KafkaConnectionError
 from pydantic import ValidationError
 from aiokafka import AIOKafkaConsumer
@@ -51,7 +50,7 @@ async def _should_cancel(redis_service: RedisService, task_id: str) -> bool:
     status_data = await redis_service.get_task_status(task_id)
     if not status_data:
         # В Redis вообще ничего нет про эту задачу — считаем, что отмены нет.
-        return False
+        return True
 
     # Проверяем статус задачи
     raw_status = status_data.get("status")
@@ -67,15 +66,7 @@ async def _should_cancel(redis_service: RedisService, task_id: str) -> bool:
     ):
         return True
 
-    # Проверяем дополнительное поле cancel_requested
-    flag = status_data.get("cancel_requested")
-    if flag is None:
-        return False
-
-    if isinstance(flag, bool):
-        return flag
-
-    return str(flag).lower() in ("1", "true", "yes", "y", "on")
+    return False
 
 async def consume_photos(redis_service: RedisService, triton_service: TritonService):
     while True:
@@ -148,6 +139,17 @@ async def _process_message_internal(
     data = json.loads(value.decode("utf-8"))
     task = PhotoTask(**data)
     logger.info(f"Received task: {task.task_id}")
+
+    if await _should_cancel(redis_service, task.task_id):
+        msg = f"[ImageWorker] Task {task.task_id} cancelled"
+        await mark_status(
+            redis_service,
+            task.task_id,
+            TaskStatus.CANCELLED,
+            debug_message=msg,
+            end_at=_now_ms(),
+        )
+        return
 
     await _process_task(task, redis_service, triton_service, cancel_event)
 
@@ -244,6 +246,11 @@ async def _process_task(
     input_path = settings.UPLOAD_DIR / task.filename
     output_path = settings.RESULT_DIR / task.filename
     window_size = 128
+
+    cancel_watch_task = asyncio.create_task(
+        redis_service.wait_cancel_event(task.task_id, cancel_event)
+    )
+
     logger.info(f"Start processing task: {task.task_id}")
     try:
         await mark_status(
@@ -265,41 +272,30 @@ async def _process_task(
             )
             return False
 
-        # img = torch.from_numpy(np.transpose(img[:, :, [2, 1, 0]], (2, 0, 1))).float()
-        # img = img.unsqueeze(0)
-        # _, _, h_old, w_old = img.size()
+        img = torch.from_numpy(np.transpose(img[:, :, [2, 1, 0]], (2, 0, 1))).float()
+        img = img.unsqueeze(0)
+        _, _, h_old, w_old = img.size()
         # h_pad = (h_old // window_size + 1) * window_size - h_old
         # w_pad = (w_old // window_size + 1) * window_size - w_old
         # img = torch.cat([img, torch.flip(img, [2])], 2)[:, :, :h_old + h_pad, :]
         # img = torch.cat([img, torch.flip(img, [3])], 3)[:, :, :, :w_old + w_pad]
 
-        try:
-            img_batch, h_old, w_old = preprocess_image_for_triton(
-                input_path=input_path,
-                window_size=window_size,
-            )
-        except ValueError as e:
-            msg = str(e)
-            await mark_status(
-                redis_service,
-                task.task_id,
-                TaskStatus.FAILED,
-                error=msg,
-                end_at=_now_ms(),
-            )
-            logger.error(msg)
-            return False
-
-        if await _should_cancel(redis_service, task.task_id):
-            cancel_event.set()
-            await mark_status(
-                redis_service,
-                task.task_id,
-                TaskStatus.CANCELLED,
-                end_at=_now_ms(),
-            )
-            logger.info(f"[ImageWorker] Task {task.task_id} cancelled before start.")
-            return True
+        # try:
+        #     img_batch, h_old, w_old = preprocess_image_for_triton(
+        #         input_path=input_path,
+        #         window_size=window_size,
+        #     )
+        # except ValueError as e:
+        #     msg = str(e)
+        #     await mark_status(
+        #         redis_service,
+        #         task.task_id,
+        #         TaskStatus.FAILED,
+        #         error=msg,
+        #         end_at=_now_ms(),
+        #     )
+        #     logger.error(msg)
+        #     return False
 
         success, scaled = await triton_service.image_infer(
             img.numpy(),
@@ -309,7 +305,18 @@ async def _process_task(
             cancel_event=cancel_event
         )
 
-        if not success or scaled is None:
+        if success and scaled is None:
+            msg = f"[ImageWorker] Task {task.task_id} cancelled"
+            await mark_status(
+                redis_service,
+                task.task_id,
+                TaskStatus.CANCELLED,
+                debug_message=msg,
+                end_at=_now_ms(),
+            )
+            return True
+
+        if not success and scaled is None:
             msg = "[ImageWorker] Triton returned None or failed"
             await mark_status(
                 redis_service,
@@ -380,6 +387,13 @@ async def _process_task(
         )
         logger.exception(f"[ImageWorker] Failed to process task {task.task_id}: {e}")
         return False
+    finally:
+        if cancel_watch_task and not cancel_watch_task.done():
+            cancel_watch_task.cancel()
+            try:
+                await cancel_watch_task
+            except Exception:
+                pass
 
 #
 # async def process_task_tiles(task: PhotoTask, redis_service: RedisService, triton_service: TritonService) -> (bool, str):
