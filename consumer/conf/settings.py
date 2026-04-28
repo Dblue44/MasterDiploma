@@ -1,9 +1,13 @@
+import os
 from functools import lru_cache
 from pathlib import Path
+
 from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
+    SHARED_STORAGE_DIR: Path = Path(os.getenv("SHARED_STORAGE_DIR", "/shared"))
+
     # Middleware
     MIDDLEWARE_CORS: bool = True
 
@@ -23,12 +27,13 @@ class Settings(BaseSettings):
     # Kafka
     KAFKA_TOPIC: str = "photo-tasks"
     KAFKA_BOOTSTRAP_SERVERS: str = "localhost:9092"
-    UPLOAD_DIR: Path = Path(r"C:\Users\stakh\PycharmProjects\MasterDiploma\app\uploads")
-    RESULT_DIR: Path = Path(r"C:\Users\stakh\PycharmProjects\MasterDiploma\app\results")
+    UPLOAD_DIR: Path = SHARED_STORAGE_DIR / "uploads"
+    RESULT_DIR: Path = SHARED_STORAGE_DIR / "results"
     KAFKA_CONNECTION_DELAY: int = 60
 
-    UPLOAD_DIR.mkdir(exist_ok=True)
-    RESULT_DIR.mkdir(exist_ok=True)
+    SHARED_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
     MAX_CONSUMER_THREADS: int = 1
     TASK_TIMEOUT_SECONDS: int = 300

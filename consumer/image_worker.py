@@ -50,7 +50,7 @@ async def _should_cancel(redis_service: RedisService, task_id: str) -> bool:
     status_data = await redis_service.get_task_status(task_id)
     if not status_data:
         # В Redis вообще ничего нет про эту задачу — считаем, что отмены нет.
-        return True
+        return False
 
     # Проверяем статус задачи
     raw_status = status_data.get("status")
@@ -253,6 +253,18 @@ async def _process_task(
 
     logger.info(f"Start processing task: {task.task_id}")
     try:
+        if await _should_cancel(redis_service, task.task_id):
+            cancel_event.set()
+            msg = f"[ImageWorker] Task {task.task_id} cancelled"
+            await mark_status(
+                redis_service,
+                task.task_id,
+                TaskStatus.CANCELLED,
+                debug_message=msg,
+                end_at=_now_ms(),
+            )
+            return True
+
         await mark_status(
             redis_service,
             task.task_id,
@@ -260,8 +272,8 @@ async def _process_task(
             started_at=_now_ms(),
         )
 
-        img = cv2.imread(str(input_path), cv2.IMREAD_COLOR).astype(np.float32) / 255.
-        if img is None:
+        img_bgr = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
+        if img_bgr is None:
             msg = f"[ImageWorker] Cannot read image at {task.task_id}"
             await mark_status(
                 redis_service,
@@ -272,6 +284,7 @@ async def _process_task(
             )
             return False
 
+        img = img_bgr.astype(np.float32) / 255.
         img = torch.from_numpy(np.transpose(img[:, :, [2, 1, 0]], (2, 0, 1))).float()
         img = img.unsqueeze(0)
         _, _, h_old, w_old = img.size()
@@ -392,6 +405,8 @@ async def _process_task(
             cancel_watch_task.cancel()
             try:
                 await cancel_watch_task
+            except asyncio.CancelledError:
+                pass
             except Exception:
                 pass
 

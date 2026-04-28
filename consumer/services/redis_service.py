@@ -2,6 +2,8 @@ import asyncio
 import json
 from redis.asyncio import Redis
 from consumer.conf import logger, settings
+from consumer.utils import TaskStatus
+
 
 def _norm(v):
     if v is None:
@@ -11,6 +13,18 @@ def _norm(v):
     if isinstance(v, bool):
         return "true" if v else "false"
     return str(v) if not isinstance(v, (int, float, bytes)) else v
+
+
+def _is_cancel_requested(payload: dict) -> bool:
+    raw_status = str(payload.get("status", "")).lower()
+    if raw_status in (
+        TaskStatus.CANCEL_REQUESTED.value,
+        TaskStatus.CANCELLED.value,
+    ):
+        return True
+
+    return str(payload.get("cancel_requested", "")).lower() == "true"
+
 
 class RedisService:
     def __init__(self):
@@ -43,8 +57,7 @@ class RedisService:
             await self.client.close()
 
     async def set_task_status(self, task_id: str, status: dict):
-        if not self.client:
-            raise RuntimeError("Redis client not initialized")
+        client = self._require()
 
         safe = {k: _norm(v) for k, v in status.items() if _norm(v) is not None}
         if not safe:
@@ -52,33 +65,33 @@ class RedisService:
 
         channel = self._channel(task_id)
 
-        await self.client.hmset(name=self._key(task_id), mapping=safe)
+        await client.hset(name=self._key(task_id), mapping=safe)
 
-        await self.client.publish(channel, json.dumps(safe))
+        await client.publish(channel, json.dumps(safe))
 
         logger.debug(f"Published status to channel {channel}: {safe}")
 
-    async def get_task_status(self, task_id: str) -> dict:
-        if not self.client:
+    def _require(self) -> Redis:
+        if self.client is None:
             raise RuntimeError("Redis client not initialized")
-        return await self.client.hgetall(self._key(task_id))
+        return self.client
+
+    async def get_task_status(self, task_id: str) -> dict:
+        client = self._require()
+        return await client.hgetall(self._key(task_id))
 
     async def task_exists(self, task_id: str) -> bool:
-        if not self.client:
-            raise RuntimeError("Redis client not initialized")
-        return await self.client.exists(task_id)
+        client = self._require()
+        return (await client.exists(self._key(task_id))) > 0
 
     async def get_all_pending_kafka_tasks(self) -> list[tuple[str, dict]]:
-        if not self.client:
-            raise RuntimeError("Redis client not initialized")
-
-        keys = await self.client.keys("*")
+        client = self._require()
         pending_tasks = []
 
-        for key in keys:
-            data = await self.client.hgetall(self._key(key))
-            if data.get("pending_kafka") == "True" or data.get("pending_kafka") is True:
-                pending_tasks.append((key, data))
+        async for key in client.scan_iter(match="task:*"):
+            data = await client.hgetall(key)
+            if str(data.get("pending_kafka", "")).lower() == "true":
+                pending_tasks.append((key.removeprefix("task:"), data))
 
         return pending_tasks
 
@@ -95,6 +108,10 @@ class RedisService:
 
         try:
             await pubsub.subscribe(channel)
+            current_status = await self.get_task_status(task_id)
+            if _is_cancel_requested(current_status):
+                cancel_event.set()
+                return
 
             async for msg in pubsub.listen():
                 if msg.get("type") != "message":
@@ -109,9 +126,7 @@ class RedisService:
                 except Exception:
                     payload = {}
 
-                raw_status = str(payload.get("status", "")).lower()
-
-                if raw_status in ("cancel_requested", "cancelled"):
+                if _is_cancel_requested(payload):
                     cancel_event.set()
                     return
         finally:

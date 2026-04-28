@@ -52,10 +52,10 @@ async def get_tasks(
 @upscale_v1.post("/downloadImages")
 async def download_images(guids: List[str], image_service: ImageService = Depends(get_image_service)):
     try:
-        if len(guids) == 1:
-            return await image_service.download_image(guid=guids[0])
-        else:
-            return await image_service.download_images(guids=guids)
+        if not guids:
+            raise HTTPException(status_code=400, detail="Guids list cannot be empty")
+
+        return await image_service.download_files(guids=guids)
     except HTTPException as he:
         raise he
     except Exception as e:

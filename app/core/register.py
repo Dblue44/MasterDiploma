@@ -5,9 +5,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.logger import logger
 from app.core import settings
 from app.api import api, ws
-from app.services import ImageService, KafkaService, RedisService, ConnectionManager
+from app.services import ImageService, KafkaService, RedisService, ConnectionManager, retry_pending_tasks
 from app.utils import ensure_unique_route_names, simplify_operation_ids, redis_pubsub_listener
 
 
@@ -15,11 +16,12 @@ from app.utils import ensure_unique_route_names, simplify_operation_ids, redis_p
 async def lifespan(app: FastAPI) -> typing.AsyncGenerator[None, None]:
     kafka_service = KafkaService()
     redis_service = RedisService()
+    background_tasks: list[asyncio.Task] = []
 
     await redis_service.start()
-    #await kafka_service.start()
-    #if not kafka_service.connected:
-    #   asyncio.create_task(kafka_service.try_reconnect_loop())
+    await kafka_service.start()
+    if not kafka_service.connected:
+        background_tasks.append(asyncio.create_task(kafka_service.try_reconnect_loop()))
 
     image_service = ImageService(kafka_service, redis_service)
     socket_manager = ConnectionManager()
@@ -29,11 +31,24 @@ async def lifespan(app: FastAPI) -> typing.AsyncGenerator[None, None]:
     app.state.redis_service = redis_service
     app.state.image_service = image_service
 
-    # asyncio.create_task(retry_pending_tasks(kafka_service, redis_service))
+    background_tasks.append(asyncio.create_task(retry_pending_tasks(kafka_service, redis_service)))
+    background_tasks.append(asyncio.create_task(redis_pubsub_listener(redis_service, socket_manager)))
 
-    asyncio.create_task(redis_pubsub_listener(redis_service, socket_manager))
+    app.state.background_tasks = background_tasks
 
     yield
+
+    for task in background_tasks:
+        task.cancel()
+    for task in background_tasks:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    logger.info("All background tasks finished")
 
     await kafka_service.stop()
     await redis_service.stop()

@@ -39,60 +39,57 @@ class RedisService:
                 decode_responses=True
             )
             await self.client.ping()
-            logger.info("Redis service started successfully.")
+            logger.info("[REDIS] Redis service started successfully.")
         except Exception as e:
-            logger.error(f"Failed to connect to Redis: {e}")
+            logger.error(f"[REDIS] Failed to connect to Redis: {e}")
             raise
 
     async def stop(self):
         if self.client:
             await self.client.close()
+            logger.info("[REDIS] Redis service stopped successfully.")
 
     def _require(self) -> Redis:
         if self.client is None:
-            raise RuntimeError("Redis client not initialized")
+            raise RuntimeError("[REDIS] Redis client not initialized")
         return self.client
 
     async def set_task_status(self, task_id: str, data: dict, *, publish: bool = True):
-        if not self.client:
-            raise RuntimeError("Redis client not initialized")
+        client = self._require()
 
         safe = {k: _norm(v) for k, v in data.items() if _norm(v) is not None}
         if not safe:
             return
 
-        await self.client.hmset(name=self._key(task_id), mapping=safe)
+        await client.hset(name=self._key(task_id), mapping=safe)
 
         if publish:
-            await self.client.publish(self._channel(task_id), json.dumps(safe))
+            await client.publish(self._channel(task_id), json.dumps(safe))
 
     async def get_task(self, task_id: str) -> dict[str, Any]:
         r = self._require()
         return await r.hgetall(self._key(task_id))
 
-    async def task_exists(self, task_id: str) -> bool:
-        r = self._require()
-        return (await r.exists(self._key(task_id))) > 0
+    async def find_task(self, task_id: str) -> dict[str, Any] | None:
+        task = await self.get_task(task_id)
+        return task or None
 
-    # async def iter_pending_kafka_tasks(self):
-    #     if not self.client:
-    #         raise RuntimeError("Redis client not initialized")
-    #
-    #     async for key in self.client.scan_iter(match="task:*"):
-    #         data = await self.client.hgetall(key)
-    #         if str(data.get("pending_kafka", "")).lower() == "true":
-    #             yield key.split("task:", 1)[1], data
+    async def require_task(self, task_id: str) -> dict[str, Any]:
+        task = await self.find_task(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        return task
+
+    async def task_exists(self, task_id: str) -> bool:
+        return await self.find_task(task_id) is not None
 
     async def get_all_pending_kafka_tasks(self) -> list[tuple[str, dict]]:
-        if not self.client:
-            raise RuntimeError("Redis client not initialized")
-
-        keys = await self.client.keys("*")
+        client = self._require()
         pending_tasks = []
 
-        for key in keys:
-            data = await self.client.hgetall(key)
-            if data.get("pending_kafka") == "True" or data.get("pending_kafka") is True:
-                pending_tasks.append((key, data))
+        async for key in client.scan_iter(match="task:*"):
+            data = await client.hgetall(key)
+            if str(data.get("pending_kafka", "")).lower() == "true":
+                pending_tasks.append((key.removeprefix("task:"), data))
 
         return pending_tasks
