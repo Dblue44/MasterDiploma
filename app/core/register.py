@@ -9,7 +9,8 @@ from app.logger import logger
 from app.core import settings
 from app.api import api, ws
 from app.services import ImageService, KafkaService, RedisService, ConnectionManager, retry_pending_tasks
-from app.utils import ensure_unique_route_names, simplify_operation_ids, redis_pubsub_listener
+from app.utils import ensure_unique_route_names, simplify_operation_ids
+from app.utils.redis_utils import redis_pubsub_listener
 
 
 @asynccontextmanager

@@ -1,6 +1,6 @@
 from pydantic import BaseModel, RootModel
 
-from app.utils import TaskStatus
+from app.utils.task_status import TaskStatus
 
 class UploadResponse(BaseModel):
     guid: str

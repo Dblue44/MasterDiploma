@@ -1,5 +1,7 @@
 import asyncio
 import json
+from typing import Any
+
 from redis.asyncio import Redis
 from consumer.conf import logger, settings
 from consumer.utils import TaskStatus
@@ -24,6 +26,12 @@ def _is_cancel_requested(payload: dict) -> bool:
         return True
 
     return str(payload.get("cancel_requested", "")).lower() == "true"
+
+async def _hset_fields(client: Redis, name: str, mapping: dict[str, Any]) -> None:
+    pipe = client.pipeline(transaction=False)
+    for field, value in mapping.items():
+        await pipe.hset(name=name, key=field, value=value)
+    await pipe.execute()
 
 
 class RedisService:
@@ -59,13 +67,17 @@ class RedisService:
     async def set_task_status(self, task_id: str, status: dict):
         client = self._require()
 
-        safe = {k: _norm(v) for k, v in status.items() if _norm(v) is not None}
+        safe = {}
+        for key, value in status.items():
+            normalized = _norm(value)
+            if normalized is not None:
+                safe[key] = normalized
         if not safe:
             return
 
         channel = self._channel(task_id)
 
-        await client.hset(name=self._key(task_id), mapping=safe)
+        await _hset_fields(client, self._key(task_id), safe)
 
         await client.publish(channel, json.dumps(safe))
 

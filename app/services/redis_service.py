@@ -18,6 +18,12 @@ def _norm(v):
         return _to_str_bool(v)
     return str(v) if not isinstance(v, (int, float, bytes)) else v
 
+async def _hset_fields(client: Redis, name: str, mapping: dict[str, Any]) -> None:
+    pipe = client.pipeline(transaction=False)
+    for field, value in mapping.items():
+        await pipe.hset(name=name, key=field, value=value)
+    await pipe.execute()
+
 class RedisService:
     def __init__(self):
         self.client = None
@@ -57,11 +63,15 @@ class RedisService:
     async def set_task_status(self, task_id: str, data: dict, *, publish: bool = True):
         client = self._require()
 
-        safe = {k: _norm(v) for k, v in data.items() if _norm(v) is not None}
+        safe = {}
+        for key, value in data.items():
+            normalized = _norm(value)
+            if normalized is not None:
+                safe[key] = normalized
         if not safe:
             return
 
-        await client.hset(name=self._key(task_id), mapping=safe)
+        await _hset_fields(client, self._key(task_id), safe)
 
         if publish:
             await client.publish(self._channel(task_id), json.dumps(safe))

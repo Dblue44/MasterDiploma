@@ -18,7 +18,7 @@ from app.logger import logger
 from app.models import UploadResponse, PhotoTask, StatusResponse
 from .kafka_service import KafkaService
 from .redis_service import RedisService
-from app.utils import TaskStatus
+from app.utils.task_status import TaskStatus
 
 
 def _now_ms() -> int:

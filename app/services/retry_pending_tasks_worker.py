@@ -5,7 +5,7 @@ from app.core import settings
 from app.logger import logger
 from app.services.kafka_service import KafkaService
 from app.services.redis_service import RedisService
-from app.utils import TaskStatus
+from app.utils.task_status import TaskStatus
 
 
 async def retry_pending_tasks(kafka_service: KafkaService, redis_service: RedisService) -> None:

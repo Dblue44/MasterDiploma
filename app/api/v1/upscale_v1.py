@@ -1,8 +1,13 @@
-from typing import List
-from fastapi import APIRouter, UploadFile, File, Request, Depends, HTTPException
+from __future__ import annotations
 
-from app.services import ImageService
+from typing import TYPE_CHECKING, List
+from fastapi import APIRouter, UploadFile, File, Form, Request, Depends, HTTPException
+from starlette.datastructures import UploadFile as StarletteUploadFile
+
 from app.models import UploadRequest, UploadResponse, StatusResponse, TaskItemResponse
+
+if TYPE_CHECKING:
+    from app.services import ImageService
 
 upscale_v1 = APIRouter()
 
@@ -11,13 +16,30 @@ def get_image_service(request: Request) -> ImageService:
 
 @upscale_v1.post("/upload", response_model=UploadResponse)
 async def upload_photo(
-        file: UploadFile = File(...),
-        scale: int = 2,
-        model_name: str = "image_scale_l_x2",
-        model_version: str = "1",
+        request: Request,
+        file: UploadFile | None = File(default=None),
+        scale: int | None = Form(default=None),
+        model_name: str | None = Form(default=None),
+        model_version: str | None = Form(default=None),
         image_service: ImageService = Depends(get_image_service)
 ):
     try:
+        if file is None:
+            form = await request.form()
+            file = form.get("file")
+            if not isinstance(file, StarletteUploadFile):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Upload file is required. Send it as multipart/form-data field 'file'.",
+                )
+
+        if scale is None:
+            scale = int(request.query_params.get("scale", 2))
+        if model_name is None:
+            model_name = request.query_params.get("model_name", "image_scale_l_x2")
+        if model_version is None:
+            model_version = request.query_params.get("model_version", "1")
+
         validated_data = UploadRequest(scale=scale)
         return await image_service.upload_photo(file, validated_data.scale, model_name, model_version)
     except HTTPException as he:
