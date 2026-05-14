@@ -1,6 +1,6 @@
 name: "image_scale_l_x2"
-backend: "pytorch"
-max_batch_size: 4
+platform: "onnxruntime_onnx"
+max_batch_size: 1
 
 input [
   {

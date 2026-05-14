@@ -48,7 +48,7 @@ services:
       "tritonserver",
       "--model-repository=/models",
       "--log-verbose=1",
-      "--backend-config=default-max-batch-size=1"
+      "--backend-config=onnxruntime,default-max-batch-size=1"
     ]
     restart: unless-stopped
     networks:

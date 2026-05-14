@@ -7,6 +7,15 @@ from tritonclient.grpc.aio import InferenceServerClient, InferInput, InferReques
 from tritonclient.utils import InferenceServerException
 from consumer.conf import logger, settings
 
+
+def get_input_name(model_name: str) -> tuple[str, str] | tuple[None, None]:
+    if model_name == "image_scale_l_x2":
+        return "x", "OUTPUT__0"
+    if model_name == "image_scale_l_x4":
+        return "input", "output"
+    return None, None
+
+
 class TritonService:
     def __init__(self):
         self.tritonClient = None
@@ -45,13 +54,19 @@ class TritonService:
             return False, None
         async with self._infer_semaphore:
             try:
+                input_name, output_name = get_input_name(model_name)
+                if input_name is None or output_name is None:
+                    logger.error(f"[Triton] ERROR get_input_name return ({input_name=},{output_name=}) for model_name: {model_name}")
+                    cancel_event.set()
+                    return False, None
+
                 infer_input = InferInput(
-                    name="x",
+                    name=input_name,
                     shape=batch.shape,
                     datatype="FP32"
                 )
                 infer_input.set_data_from_numpy(batch)
-                infer_output = InferRequestedOutput(name="OUTPUT__0")
+                infer_output = InferRequestedOutput(name=output_name)
 
                 if cancel_event.is_set():
                     return True, None
