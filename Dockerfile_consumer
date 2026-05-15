@@ -34,8 +34,7 @@ RUN apt-get update \
 COPY poetry.lock pyproject.toml ./
 
 RUN python -m venv $VIRTUAL_ENV && \
-    poetry config virtualenvs.create false && \
-    poetry install --no-dev --no-interaction --no-ansi --with consumer
+    poetry install --only main,consumer --no-root --no-interaction --no-ansi
 
 FROM python:3.12-slim AS prod
 
@@ -59,8 +58,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/venv/bin:$PATH" \
     PYTHONPATH=$WORKDIR
 
-RUN mkdir /venv && \
-    chown -R appuser:appuser $WORKDIR /venv
+RUN mkdir -p /venv /shared/uploads /shared/results && \
+    chown -R appuser:appuser $WORKDIR /venv /shared
 
 COPY --from=builder /venv /venv
 COPY ./consumer ./consumer

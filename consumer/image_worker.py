@@ -3,7 +3,6 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Tuple
-import torch
 import cv2
 import numpy as np
 from aiokafka.errors import KafkaConnectionError
@@ -11,7 +10,15 @@ from pydantic import ValidationError
 from aiokafka import AIOKafkaConsumer
 from consumer.conf import logger, settings
 from consumer.services import RedisService, TritonService
+from consumer.services.triton_service import get_model_scale
 from consumer.utils import TaskStatus, PhotoTask
+from consumer.utils.image_operations import (
+    UpscaledTritonTile,
+    prepare_image_for_triton_tiles,
+    stitch_upscaled_triton_tiles,
+    triton_output_to_bgr_image,
+)
+
 
 def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -67,6 +74,110 @@ async def _should_cancel(redis_service: RedisService, task_id: str) -> bool:
         return True
 
     return False
+
+
+def pad_small_image_to_min_size(
+    img_bgr: np.ndarray,
+    min_size: int = settings.MIN_TRITON_IMAGE_SIZE,
+) -> np.ndarray:
+    """
+    Достраивает маленькое изображение до min_size x min_size без ресайза.
+
+    Правила:
+    - справа кладется исходное изображение, отраженное по горизонтали;
+    - снизу кладется исходное изображение, отраженное по вертикали;
+    - справа снизу кладется исходное изображение, отраженное по двум осям;
+    - если одной копии не хватило, остаток остается нулевым.
+
+    Изображения, у которых обе стороны уже не меньше min_size, возвращаются без изменений.
+    """
+    if img_bgr is None:
+        raise ValueError("[ImageWorker] Cannot pad empty image")
+
+    h_old, w_old = img_bgr.shape[:2]
+    if h_old <= 0 or w_old <= 0:
+        raise ValueError("[ImageWorker] Cannot pad image with empty dimension")
+
+    target_h = max(h_old, min_size)
+    target_w = max(w_old, min_size)
+    if target_h == h_old and target_w == w_old:
+        return img_bgr
+
+    padded = np.zeros((target_h, target_w, img_bgr.shape[2]), dtype=img_bgr.dtype)
+    padded[:h_old, :w_old] = img_bgr
+
+    right_w = min(w_old, target_w - w_old)
+    if right_w > 0:
+        padded[:h_old, w_old:w_old + right_w] = np.flip(img_bgr, axis=1)[:, :right_w]
+
+    bottom_h = min(h_old, target_h - h_old)
+    if bottom_h > 0:
+        padded[h_old:h_old + bottom_h, :w_old] = np.flip(img_bgr, axis=0)[:bottom_h, :]
+
+    if right_w > 0 and bottom_h > 0:
+        padded[h_old:h_old + bottom_h, w_old:w_old + right_w] = (
+            np.flip(img_bgr, axis=(0, 1))[:bottom_h, :right_w]
+        )
+
+    return padded
+
+
+def bgr_image_to_triton_input(img_bgr: np.ndarray) -> np.ndarray:
+    """BGR uint8 HWC -> RGB float32 NCHW [0, 1]."""
+    img = img_bgr.astype(np.float32) / 255.0
+    img = np.transpose(img[:, :, [2, 1, 0]], (2, 0, 1))
+    return np.expand_dims(img, axis=0).astype(np.float32, copy=False)
+
+
+def resolve_output_scale(task_scale: int, model_name: str) -> int:
+    model_scale = get_model_scale(model_name)
+    if model_scale is None:
+        return task_scale
+
+    if model_scale != task_scale:
+        logger.warning(
+            f"[ImageWorker] Task scale {task_scale} differs from model scale {model_scale} "
+            f"for model {model_name}; using model scale"
+        )
+    return model_scale
+
+
+def resolve_triton_max_image_size(model_name: str) -> int:
+    if model_name == "image_scale_l_x2":
+        return 256
+    if model_name == "image_scale_l_x4":
+        return 512
+    return settings.MAX_TRITON_IMAGE_SIZE
+
+
+def postprocess_and_save_image(
+    upscaled_tiles: list[UpscaledTritonTile],
+    prepared_shape: Tuple[int, int],
+    original_shape: Tuple[int, int],
+    output_scale: int,
+    output_path: Path,
+) -> None:
+    original_h, original_w = original_shape
+    output_bgr = stitch_upscaled_triton_tiles(
+        upscaled_tiles,
+        output_shape=prepared_shape,
+        scale=output_scale,
+    )
+    output_bgr = output_bgr[:original_h * output_scale, :original_w * output_scale]
+
+    if not np.isfinite(output_bgr).all():
+        non_finite_count = int(np.size(output_bgr) - np.count_nonzero(np.isfinite(output_bgr)))
+        logger.warning(
+            f"[ImageWorker] Triton output contains {non_finite_count} non-finite values; "
+            "replacing them before save"
+        )
+        output_bgr = np.nan_to_num(output_bgr, nan=0.0, posinf=1.0, neginf=0.0)
+
+    output_uint8 = (np.clip(output_bgr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    success = cv2.imwrite(str(output_path), output_uint8)
+    if not success:
+        raise ValueError(f"[ImageWorker] Failed to write final image to {output_path}")
+
 
 async def consume_photos(redis_service: RedisService, triton_service: TritonService):
     while True:
@@ -154,76 +265,6 @@ async def _process_message_internal(
     await _process_task(task, redis_service, triton_service, cancel_event)
 
 
-def preprocess_image_for_triton(
-    input_path: Path,
-    window_size: int,
-) -> Tuple[np.ndarray, int, int]:
-    """
-    Читает BGR-изображение с диска, нормализует, переводит в тензор NCHW,
-    добавляет зеркальный паддинг по окнам window_size и возвращает:
-      - np.ndarray формы (1, C, H_pad, W_pad) для Triton
-      - исходные высоту и ширину (h_old, w_old)
-    """
-    img = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError(f"[ImageWorker] Cannot read image at path {input_path}")
-
-    # BGR uint8 -> float32 [0,1]
-    img = img.astype(np.float32) / 255.0
-    # BGR -> RGB и HWC -> CHW
-    img = torch.from_numpy(np.transpose(img[:, :, [2, 1, 0]], (2, 0, 1))).float()
-    # Добавляем batch dimension
-    img = img.unsqueeze(0)
-
-    _, _, h_old, w_old = img.size()
-
-    # Зеркальный паддинг до кратности window_size
-    h_pad = (h_old // window_size + 1) * window_size - h_old
-    w_pad = (w_old // window_size + 1) * window_size - w_old
-
-    img = torch.cat([img, torch.flip(img, [2])], 2)[:, :, :h_old + h_pad, :]
-    img = torch.cat([img, torch.flip(img, [3])], 3)[:, :, :, :w_old + w_pad]
-
-    return img.numpy(), h_old, w_old
-
-
-def postprocess_and_save_image(
-    scaled: np.ndarray,
-    output_path: Path,
-    h_old: int,
-    w_old: int,
-    scale: int,
-) -> None:
-    """
-    Преобразует выход Triton в BGR uint8 и сохраняет на диск.
-
-    Ожидает scaled формы (1, C, H, W) с нормализованными значениями [0,1].
-    Обрезает результат до (h_old * scale, w_old * scale) и сохраняет.
-    При проблемах выбрасывает ValueError.
-    """
-    if scaled is None:
-        raise ValueError("[ImageWorker] Triton returned None")
-
-    if scaled.ndim != 4 or scaled.shape[0] != 1:
-        raise ValueError("[ImageWorker] Unexpected output shape from Triton")
-
-    # Обрезаем до исходного размера * scale (на случай паддинга)
-    scaled = scaled[..., :h_old * scale, :w_old * scale]
-
-    # Убираем batch dim: (1, C, H, W) -> (C, H, W)
-    scaled = scaled[0]
-
-    # CHW -> HWC
-    scaled = np.transpose(scaled, (1, 2, 0))  # RGB
-    # RGB -> BGR для OpenCV
-    scaled = scaled[:, :, [2, 1, 0]]
-    # [0,1] -> [0,255] uint8
-    out_uint8 = np.clip(scaled * 255.0, 0, 255).astype(np.uint8)
-
-    success = cv2.imwrite(str(output_path), out_uint8)
-    if not success:
-        raise ValueError(f"[ImageWorker] Failed to write final image to {output_path}")
-
 async def _process_task(
         task: PhotoTask,
         redis_service: RedisService,
@@ -245,7 +286,6 @@ async def _process_task(
         """
     input_path = settings.UPLOAD_DIR / task.filename
     output_path = settings.RESULT_DIR / task.filename
-    window_size = 128
 
     cancel_watch_task = asyncio.create_task(
         redis_service.wait_cancel_event(task.task_id, cancel_event)
@@ -284,90 +324,91 @@ async def _process_task(
             )
             return False
 
-        img = img_bgr.astype(np.float32) / 255.
-        img = torch.from_numpy(np.transpose(img[:, :, [2, 1, 0]], (2, 0, 1))).float()
-        img = img.unsqueeze(0)
-        _, _, h_old, w_old = img.size()
-        # h_pad = (h_old // window_size + 1) * window_size - h_old
-        # w_pad = (w_old // window_size + 1) * window_size - w_old
-        # img = torch.cat([img, torch.flip(img, [2])], 2)[:, :, :h_old + h_pad, :]
-        # img = torch.cat([img, torch.flip(img, [3])], 3)[:, :, :, :w_old + w_pad]
-
-        # try:
-        #     img_batch, h_old, w_old = preprocess_image_for_triton(
-        #         input_path=input_path,
-        #         window_size=window_size,
-        #     )
-        # except ValueError as e:
-        #     msg = str(e)
-        #     await mark_status(
-        #         redis_service,
-        #         task.task_id,
-        #         TaskStatus.FAILED,
-        #         error=msg,
-        #         end_at=_now_ms(),
-        #     )
-        #     logger.error(msg)
-        #     return False
-
-        success, scaled = await triton_service.image_infer(
-            img.numpy(),
-            model_name=task.model_name,
-            model_version=task.model_version,
-            request_id=task.task_id,
-            cancel_event=cancel_event
-        )
-
-        if success and scaled is None:
-            msg = f"[ImageWorker] Task {task.task_id} cancelled"
-            await mark_status(
-                redis_service,
-                task.task_id,
-                TaskStatus.CANCELLED,
-                debug_message=msg,
-                end_at=_now_ms(),
-            )
-            return True
-
-        if not success and scaled is None:
-            msg = "[ImageWorker] Triton returned None or failed"
-            await mark_status(
-                redis_service,
-                task.task_id,
-                TaskStatus.FAILED,
-                error=msg,
-                end_at=_now_ms(),
-            )
-            return False
-
-        if scaled.ndim != 4 or scaled.shape[0] != 1:
-            msg = "[ImageWorker] Unexpected output shape from Triton"
-            await mark_status(
-                redis_service,
-                task.task_id,
-                TaskStatus.FAILED,
-                error=msg,
-                end_at=_now_ms(),
-            )
-            return False
-
-        # _, _, h_pad_out, w_pad_out = scaled.shape
-        #
-        # scaled = scaled[..., :h_old * task.scale, :w_old * task.scale]
-        # scaled = scaled[0]
-        # scaled = np.transpose(scaled, (1, 2, 0))  # RGB
-        # scaled = scaled[:, :, [2, 1, 0]]  # BGR
-        # out_uint8 = np.clip(scaled * 255.0, 0, 255).astype(np.uint8)
-        #
-        # success = cv2.imwrite(str(output_path), out_uint8)
-
         try:
+            output_scale = resolve_output_scale(task.scale, task.model_name)
+            max_triton_image_size = resolve_triton_max_image_size(task.model_name)
+            prepared = prepare_image_for_triton_tiles(
+                img_bgr,
+                min_size=settings.MIN_TRITON_IMAGE_SIZE,
+                max_size=max_triton_image_size,
+            )
+
+            original_shape = prepared.original_shape
+            prepared_shape = prepared.prepared_shape
+            triton_inputs = prepared.inputs
+            upscaled_tiles: list[UpscaledTritonTile] = []
+
+            for index, triton_input in enumerate(triton_inputs):
+                if cancel_event.is_set() or await _should_cancel(redis_service, task.task_id):
+                    cancel_event.set()
+                    msg = f"[ImageWorker] Task {task.task_id} cancelled"
+                    await mark_status(
+                        redis_service,
+                        task.task_id,
+                        TaskStatus.CANCELLED,
+                        debug_message=msg,
+                        end_at=_now_ms(),
+                    )
+                    return True
+
+                success, scaled = await triton_service.image_infer(
+                    triton_input.batch,
+                    model_name=task.model_name,
+                    model_version=task.model_version,
+                    request_id=f"{task.task_id}:{index}",
+                    cancel_event=cancel_event,
+                )
+
+                if not success or scaled is None:
+                    cancel_event.set()
+                    msg = f"[ImageWorker] Task {task.task_id} cancelled after Triton tile failure"
+                    await mark_status(
+                        redis_service,
+                        task.task_id,
+                        TaskStatus.CANCELLED,
+                        debug_message=msg,
+                        end_at=_now_ms(),
+                    )
+                    return True
+
+                try:
+                    tile_image = triton_output_to_bgr_image(scaled)
+                except ValueError as e:
+                    cancel_event.set()
+                    msg = f"[ImageWorker] Task {task.task_id} cancelled after Triton tile failure: {e}"
+                    await mark_status(
+                        redis_service,
+                        task.task_id,
+                        TaskStatus.CANCELLED,
+                        debug_message=msg,
+                        end_at=_now_ms(),
+                    )
+                    return True
+
+                upscaled_tiles.append(
+                    UpscaledTritonTile(
+                        image=tile_image,
+                        x=triton_input.x,
+                        y=triton_input.y,
+                        size=triton_input.size,
+                        artifact_margin=triton_input.artifact_margin,
+                        crop_left=triton_input.crop_left,
+                        crop_top=triton_input.crop_top,
+                        crop_right=triton_input.crop_right,
+                        crop_bottom=triton_input.crop_bottom,
+                        valid_x=triton_input.valid_x,
+                        valid_y=triton_input.valid_y,
+                        valid_w=triton_input.valid_w,
+                        valid_h=triton_input.valid_h,
+                    )
+                )
+
             postprocess_and_save_image(
-                scaled=scaled,
+                upscaled_tiles,
+                prepared_shape=prepared_shape,
+                original_shape=original_shape,
+                output_scale=output_scale,
                 output_path=output_path,
-                h_old=h_old,
-                w_old=w_old,
-                scale=task.scale,
             )
         except ValueError as e:
             msg = str(e)
@@ -409,216 +450,3 @@ async def _process_task(
                 pass
             except Exception:
                 pass
-
-#
-# async def process_task_tiles(task: PhotoTask, redis_service: RedisService, triton_service: TritonService) -> (bool, str):
-#     """
-#     Reads the original photo, splits it into overlapping tiles,
-#     sends tile batches to Triton, and collects the output tiles back.
-#     and that makes it great in a "large-scale" map.
-#
-#     Args:
-#         task (PhotoTask): Task data containing task_id, filename, and scale.
-#         redis_service (RedisService): A service for updating statuses in Redis.
-#         triton_service (TritonService): Service for calling Triton Inference Server.
-#
-#     Returns:
-#         Success parameter ans error message
-#     """
-#     input_path = settings.UPLOAD_DIR / task.filename
-#     output_path = settings.RESULT_DIR / task.filename
-#     logger.info(f"Start processing task: {task.task_id}")
-#     try:
-#         await redis_service.set_task_status(task.task_id, {"status": TaskStatus.RUNNING})
-#
-#         img_bgr = cv2.imread(str(input_path), cv2.IMREAD_COLOR)
-#
-#         if img_bgr is None:
-#             return False, f"[ImageWorker] Cannot read image at {task.task_id}"
-#
-#         tile = 64
-#         scale = task.scale
-#         h_old, w_old = img_bgr.shape[:2]
-#         img_padded, E, W_mask, h_idx_list, w_idx_list = preprocess_image(img_bgr=img_bgr, tile=tile, scale=scale)
-#
-#         batch_patches: list[np.ndarray] = []
-#         batch_positions: list[tuple[int, int]] = []
-#
-#         for h_idx in h_idx_list:
-#             for w_idx in w_idx_list:
-#                 tile_bgr = img_padded[h_idx: h_idx + tile, w_idx: w_idx + tile]
-#
-#                 patch_tensor = preprocess_image_tile(tile_bgr=tile_bgr)
-#
-#                 batch_patches.append(patch_tensor)
-#                 batch_positions.append((h_idx, w_idx))
-#
-#                 if len(batch_patches) == settings.TRITON_BATCH_SIZE:
-#                     processed = await flush_batch(task, triton_service, batch_patches, batch_positions)
-#                     if not processed:
-#                         return False, f"[ImageWorker] Triton return empty list"
-#                     E, W_mask = accumulate(processed=processed, scale=scale, tile=tile, E=E, W_mask=W_mask)
-#                     batch_patches = []
-#                     batch_positions = []
-#
-#         if len(batch_patches) > 0:
-#             processed = await flush_batch(task, triton_service, batch_patches, batch_positions)
-#             if not processed:
-#                 return False, f"[ImageWorker] Triton return empty list"
-#             E, W_mask = accumulate(processed=processed, scale=scale, tile=tile, E=E, W_mask=W_mask)
-#
-#         output_acc = E / W_mask
-#
-#         # Trim off the tail "extra" areas to return the size (h_old*scale, w_old*scale)
-#         output_acc = output_acc[:, : h_old * scale, : w_old * scale]
-#
-#         # Return to uint8 BGR: CHW→HWC, RGB→BGR, [0..1]→[0..255]
-#         output_hwc = np.transpose(output_acc[[2, 1, 0], :, :], (1, 2, 0))
-#         output_uint8 = (np.clip(output_hwc, 0.0, 1.0) * 255.0).round().astype(np.uint8)
-#
-#         success = cv2.imwrite(str(output_path), output_uint8)
-#
-#         if not success:
-#             return False, f"[ImageWorker] Failed to write final image to {output_path}"
-#
-#         await redis_service.set_task_status(task.task_id, {"status": TaskStatus.COMPLETED})
-#         logger.info(f"[ImageWorker] Task {task.task_id} completed successfully.")
-#         return True, None
-#     except Exception as e:
-#         await redis_service.set_task_status(task.task_id, {
-#             "status": TaskStatus.FAILED,
-#             "error": str(e)
-#         })
-#         logger.exception(f"[ImageWorker] Failed to process task {task.task_id}: {e}")
-#
-#
-# def accumulate(processed: List[Tuple[Tuple[int, int], np.ndarray]],
-#                scale: int,
-#                tile: int, E, W_mask):
-#     """
-#     Accumulates the output tiles in E and increments the W_mask counter.
-#
-#     Args:
-#         :param processed: List of tuples ((h_id, w_idx), scaled_chw).
-#         :param scale: Degree of magnification
-#         :param tile: How many pixels should the tiles overlap by
-#         :param E:
-#         :param W_mask:
-#     """
-#     for (h0, w0), scaled_chw in processed:
-#         h_out_start = h0 * scale
-#         h_out_end = h_out_start + tile * scale
-#         w_out_start = w0 * scale
-#         w_out_end = w_out_start + tile * scale
-#         E[:, h_out_start:h_out_end, w_out_start:w_out_end] += scaled_chw
-#         W_mask[:, h_out_start:h_out_end, w_out_start:w_out_end] += 1.0
-#     return E, W_mask
-#
-#
-# async def flush_batch(task: PhotoTask,
-#                       triton_service: TritonService,
-#                       batch_patches: List[np.ndarray],
-#                       batch_positions: List[Tuple[int, int]]):
-#     """
-#     Sends accumulated tiles (batch_patches) to Triton as a single batch
-#     and returns a list of pairs (position, scaled_chw).
-#
-#     Returns:
-#         List of maps: ((h_id, w_id), scaled_chw), where scaled_php has size (3, tile*scale, tile*zoom), dtype float32.
-#     """
-#     if not batch_patches:
-#         return []
-#
-#     batched = np.stack(batch_patches, axis=0)  # shape=(n,3,64,64)
-#     success, scaled = await triton_service.image_infer(
-#         batched,
-#         model_name=task.model_name,
-#         model_version=task.model_version,
-#         request_id=task.task_id
-#     )
-#     if success is False:
-#         return []
-#
-#     results: List[np.ndarray]
-#     if scaled.ndim == 4:
-#         results = [scaled[i] for i in range(scaled.shape[0])]
-#     elif scaled.ndim == 3:
-#         results = [scaled]
-#     else:
-#         raise RuntimeError(f"Unexpected output shape from Triton: {scaled.shape}")
-#
-#     positions: List[Tuple[int, int]] = batch_positions.copy()
-#     return list(zip(positions, results))
-#
-#
-# def preprocess_image_padding(img_bgr: np.ndarray, tile: int, scale: int):
-#     h_old, w_old = img_bgr.shape[:2]
-#     overlap = settings.TRITON_OVERLAP_SIZE
-#     stride = tile - overlap
-#
-#     h_pad = 0 if (h_old % tile == 0) else ((h_old // tile + 1) * tile - h_old)
-#     w_pad = 0 if (w_old % tile == 0) else ((w_old // tile + 1) * tile - w_old)
-#
-#     img_padded = cv2.copyMakeBorder(
-#         img_bgr,
-#         top=0, bottom=h_pad,
-#         left=0, right=w_pad,
-#         borderType=cv2.BORDER_REFLECT
-#     )
-#
-#     h_pad_total = h_old + h_pad
-#     w_pad_total = w_old + w_pad
-#
-#     # 4) Подготовка для аккумуляции выходных данных:
-#     #    - E: сумма выходных тайлов (3, H_pad*scale, W_pad*scale), float32
-#     #    - W_mask: счётчик попаданий (3, H_pad*scale, W_pad*scale), float32
-#     H_out = h_pad_total * scale
-#     W_out = w_pad_total * scale
-#     E = np.zeros((3, H_out, W_out), dtype=np.float32)
-#     W_mask = np.zeros((3, H_out, W_out), dtype=np.float32)
-#
-#     h_idx_list = list(range(0, h_pad_total - tile + 1, stride))
-#     if h_idx_list[-1] != h_pad_total - tile:
-#         h_idx_list.append(h_pad_total - tile)
-#     w_idx_list = list(range(0, w_pad_total - tile + 1, stride))
-#     if w_idx_list[-1] != w_pad_total - tile:
-#         w_idx_list.append(w_pad_total - tile)
-#
-#     return img_padded, E, W_mask, h_idx_list, w_idx_list
-#
-#
-# def preprocess_image(img_bgr: np.ndarray, tile: int, scale: int):
-#     h_old, w_old = img_bgr.shape[:2]
-#     overlap = settings.TRITON_OVERLAP_SIZE
-#     stride = tile - overlap
-#
-#     if h_old < tile or w_old < tile:
-#         h_idx_list = [0]
-#         w_idx_list = [0]
-#
-#         E = np.zeros((3, h_old * scale, w_old * scale), dtype=np.float32)
-#         W_mask = np.zeros((3, h_old * scale, w_old * scale), dtype=np.float32)
-#         return img_bgr, E, W_mask, h_idx_list, w_idx_list
-#
-#     h_idx_list = list(range(0, h_old - tile + 1, stride))
-#     w_idx_list = list(range(0, w_old - tile + 1, stride))
-#
-#     if h_idx_list[-1] != (h_old - tile):
-#         h_idx_list.append(h_old - tile)
-#     if w_idx_list[-1] != (w_old - tile):
-#         w_idx_list.append(w_old - tile)
-#
-#     H_out = h_old * scale
-#     W_out = w_old * scale
-#     E = np.zeros((3, H_out, W_out), dtype=np.float32)
-#     W_mask = np.zeros((3, H_out, W_out), dtype=np.float32)
-#
-#     return img_bgr, E, W_mask, h_idx_list, w_idx_list
-#
-#
-# def preprocess_image_tile(tile_bgr: np.ndarray) -> np.ndarray:
-#     # BGR -> RGB and normalization
-#     tile_rgb = (cv2.cvtColor(tile_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)) / 255.0
-#     # HWC -> CHW
-#     tile_chw = np.transpose(tile_rgb, (2, 0, 1))
-#     return tile_chw

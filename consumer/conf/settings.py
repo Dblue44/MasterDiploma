@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     TRITON_SERVER_URL: str | None = Field(default=None, validation_alias="TRITON_SERVER_URL")
     TRITON_BATCH_SIZE: int = Field(default=1, validation_alias="TRITON_BATCH_SIZE")
     TRITON_OVERLAP_SIZE: int = Field(default=32, validation_alias="TRITON_OVERLAP_SIZE")
+    MIN_TRITON_IMAGE_SIZE: int = 256
+    MAX_TRITON_IMAGE_SIZE: int = 256
 
     # Redis
     REDIS_SERVER: str = Field(default="localhost", validation_alias="REDIS_SERVER")

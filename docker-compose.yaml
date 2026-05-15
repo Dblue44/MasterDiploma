@@ -2,28 +2,39 @@ version: '3.8'
 
 services:
   backend:
-    image: dstakheev/master-diploma:1.1.0
+    image: dstakheev/master_app:1.4
+    ports:
+      - "8081:8081"
+    env_file:
+      - ./master_app.env
     depends_on:
-      triton:
-        condition: service_healthy
       init-kafka:
-        condition: service_started
+        condition: service_completed_successfully
       redis:
-        condition: service_healthy
+          condition: service_healthy
     volumes:
       - shared_storage:/shared
+    networks:
+      - kafka-net
+      - redis-net
 
   consumer:
-    image: dstakheev/dstakheev/master-diploma-consumer:1.0.0
+    image: dstakheev/master_consumer:1.4
+    env_file:
+      - ./master_consumer.env
     depends_on:
       triton:
         condition: service_healthy
       init-kafka:
-        condition: service_started
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
     volumes:
       - shared_storage:/shared
+    networks:
+      - kafka-net
+      - triton-net
+      - redis-net
 
   triton:
     image: nvcr.io/nvidia/tritonserver:25.05-py3
@@ -50,6 +61,16 @@ services:
       "--log-verbose=1",
       "--backend-config=onnxruntime,default-max-batch-size=1"
     ]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import urllib.request; urls=['http://localhost:8000/v2/health/ready','http://localhost:8000/v2/models/image_scale_l_x2/versions/1/ready','http://localhost:8000/v2/models/image_scale_l_x4/versions/1/ready']; [urllib.request.urlopen(u, timeout=5).read() for u in urls]\""
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 60
+      start_period: 60s
     restart: unless-stopped
     networks:
       - triton-net
@@ -57,6 +78,9 @@ services:
   prometheus:
     image: prom/prometheus:latest
     container_name: prometheus
+    depends_on:
+      triton:
+        condition: service_healthy
     ports:
       - "9090:9090"
     volumes:
@@ -64,8 +88,6 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
     restart: unless-stopped
-    depends_on:
-      - triton
     networks:
       - triton-net
 
@@ -97,6 +119,12 @@ services:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
       ZOOKEEPER_SERVER_ID: 1
+    healthcheck:
+      test: [ "CMD-SHELL", "echo srvr | nc -w 2 localhost 2181 | grep -q 'Mode:'" ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
     networks:
       - kafka-net
 
@@ -105,7 +133,8 @@ services:
     hostname: kafka
     container_name: kafka
     depends_on:
-      - zookeeper
+      zookeeper:
+        condition: service_healthy
     ports:
       - "9092:9092"
       - "29092:29092"
@@ -123,6 +152,13 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_JMX_PORT: 9997
       KAFKA_JMX_HOSTNAME: kafka
+    healthcheck:
+      test: [ "CMD-SHELL", "kafka-topics --bootstrap-server localhost:29092 --list >/dev/null 2>&1" ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+
     networks:
       - kafka-net
 
@@ -130,18 +166,12 @@ services:
     image: confluentinc/cp-kafka:7.8.0
     entrypoint: [ '/bin/sh', '-c' ]
     depends_on:
-      - kafka
-      - kafka-ui
+      kafka:
+        condition: service_healthy
     command: |
       "
-      echo -e 'Waiting kafka server'
-      kafka-topics --bootstrap-server kafka:29092 --list
-
-      echo -e 'Creating kafka topics'
       kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic photo-tasks --replication-factor 1 --partitions 1
-
-      echo -e 'Successfully created the following topics:'
-      kafka-topics --bootstrap-server kafka:29092 --list
+      kafka-topics --bootstrap-server kafka:29092 --describe --topic photo-tasks
       "
     networks:
       - kafka-net
@@ -173,11 +203,20 @@ services:
       - "6379:6379"
     volumes:
       - redis-cache:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - redis-net
 
 networks:
   kafka-net:
     driver: bridge
   triton-net:
+    driver: bridge
+  redis-net:
     driver: bridge
 
 volumes:

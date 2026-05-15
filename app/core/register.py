@@ -107,6 +107,10 @@ def register_router(app: FastAPI):
     app.include_router(api)
     app.include_router(ws)
 
+    @app.get("/health", include_in_schema=False)
+    async def health():
+        return {"status": "ok"}
+
     # Extra
     ensure_unique_route_names(app)
     simplify_operation_ids(app)

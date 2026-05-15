@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 from typing import Tuple, Any
 
 import grpc
@@ -8,12 +9,45 @@ from tritonclient.utils import InferenceServerException
 from consumer.conf import logger, settings
 
 
+@dataclass(frozen=True)
+class TritonModelConfig:
+    input_name: str
+    output_name: str
+    scale: int
+
+
+MODEL_CONFIGS: dict[str, TritonModelConfig] = {
+    # model_repository/image_scale_l_x2/config.pbtxt
+    "image_scale_l_x2": TritonModelConfig(
+        input_name="x",
+        output_name="OUTPUT__0",
+        scale=2,
+    ),
+    # model_repository/image_scale_l_x4/config.pbtxt
+    "image_scale_l_x4": TritonModelConfig(
+        input_name="input",
+        output_name="output",
+        scale=4,
+    ),
+}
+
+
+def get_model_config(model_name: str) -> TritonModelConfig | None:
+    return MODEL_CONFIGS.get(model_name)
+
+
+def get_model_scale(model_name: str) -> int | None:
+    model_config = get_model_config(model_name)
+    if model_config is None:
+        return None
+    return model_config.scale
+
+
 def get_input_name(model_name: str) -> tuple[str, str] | tuple[None, None]:
-    if model_name == "image_scale_l_x2":
-        return "x", "OUTPUT__0"
-    if model_name == "image_scale_l_x4":
-        return "input", "output"
-    return None, None
+    model_config = get_model_config(model_name)
+    if model_config is None:
+        return None, None
+    return model_config.input_name, model_config.output_name
 
 
 class TritonService:
@@ -22,6 +56,13 @@ class TritonService:
         self.connected = False
         self._lock = asyncio.Lock()
         self._infer_semaphore = asyncio.Semaphore(1)
+
+    @staticmethod
+    def _read_output(resp: Any, output_name: str) -> Any:
+        output = resp.as_numpy(output_name)
+        if output is None:
+            logger.error(f"[Triton] Response does not contain expected output tensor: {output_name}")
+        return output
 
     async def start(self):
         async with self._lock:
@@ -54,21 +95,20 @@ class TritonService:
             return False, None
         async with self._infer_semaphore:
             try:
-                input_name, output_name = get_input_name(model_name)
-                if input_name is None or output_name is None:
-                    logger.error(f"[Triton] ERROR get_input_name return ({input_name=},{output_name=}) for model_name: {model_name}")
-                    cancel_event.set()
+                model_config = get_model_config(model_name)
+                if model_config is None:
+                    logger.error(f"[Triton] Unsupported model_name: {model_name}")
                     return False, None
 
                 infer_input = InferInput(
-                    name=input_name,
+                    name=model_config.input_name,
                     shape=batch.shape,
                     datatype="FP32"
                 )
                 infer_input.set_data_from_numpy(batch)
-                infer_output = InferRequestedOutput(name=output_name)
+                infer_output = InferRequestedOutput(name=model_config.output_name)
 
-                if cancel_event.is_set():
+                if cancel_event is not None and cancel_event.is_set():
                     return True, None
 
                 infer_task = asyncio.create_task(
@@ -83,7 +123,8 @@ class TritonService:
 
                 if cancel_event is None:
                     resp = await infer_task
-                    return True, resp.as_numpy("OUTPUT__0")
+                    output = self._read_output(resp, model_config.output_name)
+                    return output is not None, output
 
                 cancel_task = asyncio.create_task(cancel_event.wait())
 
@@ -108,7 +149,8 @@ class TritonService:
                 if infer_task in done:
                     try:
                         resp = infer_task.result()
-                        return True, resp.as_numpy("OUTPUT__0")
+                        output = self._read_output(resp, model_config.output_name)
+                        return output is not None, output
                     finally:
                         if not cancel_task.done():
                             cancel_task.cancel()
