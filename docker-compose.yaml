@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   backend:
-    image: dstakheev/master_app:1.4
+    image: dstakheev/master_app:1.5
     ports:
       - "8081:8081"
     env_file:
@@ -19,7 +19,7 @@ services:
       - redis-net
 
   consumer:
-    image: dstakheev/master_consumer:1.4
+    image: dstakheev/master_consumer:1.5
     env_file:
       - ./master_consumer.env
     depends_on:
@@ -58,7 +58,7 @@ services:
     command: [
       "tritonserver",
       "--model-repository=/models",
-      "--log-verbose=1",
+      "--log-verbose=0",
       "--backend-config=onnxruntime,default-max-batch-size=1"
     ]
     healthcheck:

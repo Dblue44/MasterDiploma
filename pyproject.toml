@@ -22,8 +22,7 @@ fastapi = "^0.116.0"
 uvicorn = {extras = ["standard"], version = "^0.35.0"}
 
 [tool.poetry.group.consumer.dependencies]
-tritonclient = {extras = ["grpc", "cuda"], version = "^2.58.0"}
-torch = "^2.7.1"
+tritonclient = {extras = ["grpc"], version = "^2.58.0"}
 
 [build-system]
 requires = ["poetry-core"]

@@ -104,13 +104,13 @@ def _safe_remove(path: Path) -> None:
         pass
 
 
-def _download_filename(guid: str, filename: str) -> str:
+def _download_filename(guid: str, filename: str, scale: int) -> str:
     storage_filename = _storage_filename(filename)
     if storage_filename.startswith(f"{guid}_"):
-        return f"x2_{storage_filename.removeprefix(f'{guid}_')}"
+        return f"x{scale}_{storage_filename.removeprefix(f'{guid}_')}"
     if storage_filename.startswith(guid):
-        return f"x2_{storage_filename.removeprefix(guid).lstrip('_')}"
-    return f"x2_{storage_filename}"
+        return f"x{scale}_{storage_filename.removeprefix(guid).lstrip('_')}"
+    return f"x{scale}_{storage_filename}"
 
 
 def _storage_filename(filename: str) -> str:
@@ -126,7 +126,7 @@ def _original_download_filename(guid: str, filename: str) -> str:
     return f"low_{storage_filename}"
 
 
-def _existing_result_files(task_files: list[tuple[str, str]]) -> tuple[list[tuple[Path, str]], list[str]]:
+def _existing_result_files(task_files: list[tuple[str, str]], scale: int) -> tuple[list[tuple[Path, str]], list[str]]:
     files_to_download: list[tuple[Path, str]] = []
     missing: list[str] = []
 
@@ -136,7 +136,7 @@ def _existing_result_files(task_files: list[tuple[str, str]]) -> tuple[list[tupl
             missing.append(guid)
             continue
 
-        files_to_download.append((file_path, _download_filename(guid, filename)))
+        files_to_download.append((file_path, _download_filename(guid, filename, scale)))
 
     return files_to_download, missing
 
@@ -291,13 +291,14 @@ class ImageService:
         tasks = await asyncio.gather(*(self.redis.find_task(guid) for guid in guids))
         for guid, task_data in zip(guids, tasks):
             filename = task_data.get("filename") if task_data else None
+            scale = task_data.get("scale") if task_data else None
             if not filename:
                 missing.append(guid)
                 continue
 
             task_files.append((guid, filename))
 
-        files_to_download, missing_files = await asyncio.to_thread(_existing_result_files, task_files)
+        files_to_download, missing_files = await asyncio.to_thread(_existing_result_files, task_files, scale)
         missing.extend(missing_files)
 
         if missing:
