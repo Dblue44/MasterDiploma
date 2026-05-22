@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Tuple
@@ -144,7 +146,7 @@ def resolve_output_scale(task_scale: int, model_name: str) -> int:
 
 def resolve_triton_max_image_size(model_name: str) -> int:
     if model_name == "image_scale_l_x2":
-        return 256
+        return 512
     if model_name == "image_scale_l_x4":
         return 512
     return settings.MAX_TRITON_IMAGE_SIZE
@@ -180,36 +182,53 @@ def postprocess_and_save_image(
 
 
 async def consume_photos(redis_service: RedisService, triton_service: TritonService):
+    connect_attempt = 0
     while True:
+        connect_attempt += 1
+        consumer_id = (
+            f"{settings.KAFKA_CLIENT_ID}-{socket.gethostname()}-"
+            f"{os.getpid()}-{connect_attempt}"
+        )
         consumer = AIOKafkaConsumer(
             settings.KAFKA_TOPIC,
             bootstrap_servers=settings.KAFKA_BOOTSTRAP_SERVERS,
-            group_id="photo-workers",
+            group_id=settings.KAFKA_GROUP_ID,
+            client_id=consumer_id,
             session_timeout_ms=30000,
             heartbeat_interval_ms=10000,
             max_poll_interval_ms=300000,
             enable_auto_commit=True
         )
+        started = False
         try:
-            logger.info("[Consumer] Trying connect to Kafka.")
+            logger.info(f"[Consumer] Trying connect to Kafka as {consumer_id}.")
             await consumer.start()
-            logger.info(f"[Consumer] Kafka consumer started for topic: {settings.KAFKA_TOPIC}")
+            started = True
+            logger.info(
+                f"[Consumer] Kafka consumer started for topic: {settings.KAFKA_TOPIC}, "
+                f"group: {settings.KAFKA_GROUP_ID}, client_id: {consumer_id}"
+            )
 
             try:
                 async for msg in consumer:
-                    asyncio.create_task(handle_message(msg.value, redis_service, triton_service))
+                    await handle_message(msg.value, redis_service, triton_service)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.exception(f"[Consumer] Unexpected error while consuming messages: {e}")
-            # finally:
-            #     await consumer.stop()
-            #     logger.info("[Consumer] Kafka consumer stopped.")
-            #     break
+                await asyncio.sleep(settings.KAFKA_CONNECTION_DELAY)
+        except asyncio.CancelledError:
+            raise
         except KafkaConnectionError as e:
             logger.warning(f"[Consumer] Kafka unavailable: {e}")
             await asyncio.sleep(settings.KAFKA_CONNECTION_DELAY)
         except Exception as e:
             logger.exception(f"[Consumer] Unexpected error starting Kafka consumer: {e}")
             await asyncio.sleep(settings.KAFKA_CONNECTION_DELAY)
+        finally:
+            if started:
+                await consumer.stop()
+                logger.info(f"[Consumer] Kafka consumer stopped: {consumer_id}")
 
 
 async def handle_message(
@@ -227,28 +246,37 @@ async def handle_message(
     Returns:
         None
     """
+    global task
     try:
+        data = json.loads(value.decode("utf-8"))
+        task = PhotoTask(**data)
         cancel_event = asyncio.Event()
         await asyncio.wait_for(
-            _process_message_internal(value, redis_service, triton_service, cancel_event),
+            _process_message_internal(task, redis_service, triton_service, cancel_event),
             timeout=settings.TASK_TIMEOUT_SECONDS
         )
     except (json.JSONDecodeError, ValidationError) as e:
         logger.exception(f"Failed to parse incoming message: {e}")
     except asyncio.TimeoutError:
-        logger.error(f"[Consumer] Task processing timeout after {settings.TASK_TIMEOUT_SECONDS}s")
+        msg = f"[Consumer] Task {task.task_id} processing timeout after {settings.TASK_TIMEOUT_SECONDS}s"
+        await mark_status(
+            redis_service,
+            task.task_id,
+            TaskStatus.FAILED,
+            error=msg,
+            end_at=_now_ms(),
+        )
+        logger.error(msg)
     except Exception as e:
         logger.exception(f"[ImageWorker] Error: {e}")
 
 
 async def _process_message_internal(
-    value: bytes,
+    task: PhotoTask,
     redis_service: RedisService,
     triton_service: TritonService,
     cancel_event: asyncio.Event
 ) -> None:
-    data = json.loads(value.decode("utf-8"))
-    task = PhotoTask(**data)
     logger.info(f"Received task: {task.task_id}")
 
     if await _should_cancel(redis_service, task.task_id):
@@ -338,6 +366,8 @@ async def _process_task(
             triton_inputs = prepared.inputs
             upscaled_tiles: list[UpscaledTritonTile] = []
 
+            logger.info(f"Start processing task: {len(triton_inputs)} tiles")
+
             for index, triton_input in enumerate(triton_inputs):
                 if cancel_event.is_set() or await _should_cancel(redis_service, task.task_id):
                     cancel_event.set()
@@ -351,6 +381,8 @@ async def _process_task(
                     )
                     return True
 
+                logger.info(f"Infed: {index} tile for task: {task.task_id}")
+
                 success, scaled = await triton_service.image_infer(
                     triton_input.batch,
                     model_name=task.model_name,
@@ -358,6 +390,8 @@ async def _process_task(
                     request_id=f"{task.task_id}:{index}",
                     cancel_event=cancel_event,
                 )
+
+                logger.info(f"Complete infed: {index} tile for task: {task.task_id}. Original shape: {original_shape}. Prepared shape: {prepared_shape}")
 
                 if not success or scaled is None:
                     cancel_event.set()

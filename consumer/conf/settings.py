@@ -42,6 +42,8 @@ class Settings(BaseSettings):
         default="localhost:9092",
         validation_alias="KAFKA_BOOTSTRAP_SERVERS",
     )
+    KAFKA_GROUP_ID: str = Field(default="photo-workers", validation_alias="KAFKA_GROUP_ID")
+    KAFKA_CLIENT_ID: str = Field(default="photo-worker", validation_alias="KAFKA_CLIENT_ID")
     KAFKA_CONNECTION_DELAY: int = Field(default=60, validation_alias="KAFKA_CONNECTION_DELAY")
 
     UPLOAD_DIR: Path = SHARED_STORAGE_DIR / "uploads"
@@ -52,7 +54,7 @@ class Settings(BaseSettings):
     RESULT_DIR.mkdir(parents=True, exist_ok=True)
 
     MAX_CONSUMER_THREADS: int = Field(default=1, validation_alias="MAX_CONSUMER_THREADS")
-    TASK_TIMEOUT_SECONDS: int = Field(default=300, validation_alias="TASK_TIMEOUT_SECONDS")
+    TASK_TIMEOUT_SECONDS: int = Field(default=360, validation_alias="TASK_TIMEOUT_SECONDS")
 
     @model_validator(mode="after")
     def set_triton_server_url(self):

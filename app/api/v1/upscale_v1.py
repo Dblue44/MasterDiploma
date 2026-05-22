@@ -11,8 +11,21 @@ if TYPE_CHECKING:
 
 upscale_v1 = APIRouter()
 
+MODEL_NAME_BY_SCALE = {
+    2: "image_scale_l_x2",
+    4: "image_scale_l_x4",
+}
+
+
 def get_image_service(request: Request) -> ImageService:
     return request.app.state.image_service
+
+
+def _model_name_for_scale(scale: int) -> str:
+    model_name = MODEL_NAME_BY_SCALE.get(scale)
+    if model_name is None:
+        raise HTTPException(status_code=400, detail="Unsupported scale. Supported scales: 2, 4")
+    return model_name
 
 @upscale_v1.post("/upload", response_model=UploadResponse)
 async def upload_photo(
@@ -35,12 +48,16 @@ async def upload_photo(
 
         if scale is None:
             scale = int(request.query_params.get("scale", 2))
+        validated_data = UploadRequest(scale=scale)
+
         if model_name is None:
-            model_name = request.query_params.get("model_name", "image_scale_l_x2")
+            model_name = request.query_params.get("model_name")
+        if model_name is None:
+            model_name = _model_name_for_scale(validated_data.scale)
+
         if model_version is None:
             model_version = request.query_params.get("model_version", "1")
 
-        validated_data = UploadRequest(scale=scale)
         return await image_service.upload_photo(file, validated_data.scale, model_name, model_version)
     except HTTPException as he:
         raise he

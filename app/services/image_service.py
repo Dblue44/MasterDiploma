@@ -126,11 +126,11 @@ def _original_download_filename(guid: str, filename: str) -> str:
     return f"low_{storage_filename}"
 
 
-def _existing_result_files(task_files: list[tuple[str, str]], scale: int) -> tuple[list[tuple[Path, str]], list[str]]:
+def _existing_result_files(task_files: list[tuple[str, str, int]]) -> tuple[list[tuple[Path, str]], list[str]]:
     files_to_download: list[tuple[Path, str]] = []
     missing: list[str] = []
 
-    for guid, filename in task_files:
+    for guid, filename, scale in task_files:
         file_path = settings.RESULT_DIR / _storage_filename(filename)
         if not file_path.exists():
             missing.append(guid)
@@ -161,6 +161,26 @@ TERMINAL_STATUSES = {
     TaskStatus.FAILED.value,
     TaskStatus.CANCELLED.value,
 }
+
+
+MIN_IMAGE_DIMENSION = 20
+MAX_IMAGE_ASPECT_RATIO = 5
+
+
+def _validate_image_dimensions(width: int, height: int) -> None:
+    if width < MIN_IMAGE_DIMENSION or height < MIN_IMAGE_DIMENSION:
+        logger.warning("Image dimensions too small")
+        raise HTTPException(status_code=400, detail="IMAGE_SIZE_ERROR")
+
+    if width > 1020 or height > 920:
+        logger.warning("Image pixel count too large")
+        raise HTTPException(status_code=400, detail="IMAGE_SIZE_ERROR")
+
+    shorter_side = min(width, height)
+    longer_side = max(width, height)
+    if longer_side / shorter_side > MAX_IMAGE_ASPECT_RATIO:
+        logger.warning("Image aspect ratio too large")
+        raise HTTPException(status_code=400, detail="IMAGE_SIZE_ERROR")
 
 
 class ImageService:
@@ -194,53 +214,57 @@ class ImageService:
         finally:
             await file.close()
 
-        if width > 1080 or height > 920:
-            logger.warning("Image size too large")
-            await asyncio.to_thread(_safe_remove, save_path)
-            raise HTTPException(status_code=400, detail="Image dimensions too large")
-
-        task = PhotoTask(task_id=task_id, filename=filename, scale=scale, model_name=model_name, model_version=model_version)
-        task_status_payload = {
-            "filename": filename,
-            "scale": scale,
-            "model_name": model_name,
-            "model_version": model_version,
-            "file_size": file_size,
-            "width": width,
-            "height": height,
-        }
-
         try:
-            logger.info(f"Trying to send task {task_id} to Kafka")
-            await self.kafka.send_task(settings.KAFKA_TOPIC, task.model_dump())
-            logger.info(f"Task {task_id} successfully sent to Kafka")
-        except Exception as e:
-            logger.error(f"Failed to send task {task_id} to Kafka: {e}")
+            _validate_image_dimensions(width, height)
+
+            task = PhotoTask(task_id=task_id, filename=filename, scale=scale, model_name=model_name, model_version=model_version)
+            task_status_payload = {
+                "filename": filename,
+                "scale": scale,
+                "model_name": model_name,
+                "model_version": model_version,
+                "file_size": file_size,
+                "width": width,
+                "height": height,
+            }
+
+            try:
+                logger.info(f"Trying to send task {task_id} to Kafka")
+                await self.kafka.send_task(settings.KAFKA_TOPIC, task.model_dump())
+                logger.info(f"Task {task_id} successfully sent to Kafka")
+            except Exception as e:
+                logger.error(f"Failed to send task {task_id} to Kafka: {e}")
+                try:
+                    await self.redis.set_task_status(task_id, {
+                        "status": TaskStatus.SENDING.value,
+                        "pending_kafka": True,
+                        "error": str(e),
+                        **task_status_payload,
+                    })
+                except Exception as redis_error:
+                    logger.exception(
+                        f"Failed to persist pending Kafka task {task_id} to Redis: {redis_error}"
+                    )
+                return UploadResponse(guid=task_id, name=file.filename, status=TaskStatus.QUEUED.value, upscale=str(scale))
+
             try:
                 await self.redis.set_task_status(task_id, {
-                    "status": TaskStatus.SENDING.value,
-                    "pending_kafka": True,
-                    "error": str(e),
+                    "status": TaskStatus.QUEUED.value,
+                    "started_at": _now_ms(),
+                    "pending_kafka": False,
+                    "error": "",
                     **task_status_payload,
                 })
-            except Exception as redis_error:
-                logger.exception(
-                    f"Failed to persist pending Kafka task {task_id} to Redis: {redis_error}"
-                )
+            except Exception as e:
+                logger.exception(f"Task {task_id} was sent to Kafka, but Redis update failed: {e}")
+
             return UploadResponse(guid=task_id, name=file.filename, status=TaskStatus.QUEUED.value, upscale=str(scale))
-
-        try:
-            await self.redis.set_task_status(task_id, {
-                "status": TaskStatus.QUEUED.value,
-                "started_at": _now_ms(),
-                "pending_kafka": False,
-                "error": "",
-                **task_status_payload,
-            })
-        except Exception as e:
-            logger.exception(f"Task {task_id} was sent to Kafka, but Redis update failed: {e}")
-
-        return UploadResponse(guid=task_id, name=file.filename, status=TaskStatus.QUEUED.value, upscale=str(scale))
+        except HTTPException:
+            await asyncio.to_thread(_safe_remove, save_path)
+            raise
+        except Exception:
+            await asyncio.to_thread(_safe_remove, save_path)
+            raise
 
     async def get_status(self, task_id: str) -> dict:
         logger.debug(f"Getting status for task: {task_id}")
@@ -286,19 +310,19 @@ class ImageService:
         logger.debug(f"[Download] Try get images by task IDs: {guids}")
 
         missing: list[str] = []
-        task_files: list[tuple[str, str]] = []
+        task_files: list[tuple[str, str, int]] = []
 
         tasks = await asyncio.gather(*(self.redis.find_task(guid) for guid in guids))
         for guid, task_data in zip(guids, tasks):
             filename = task_data.get("filename") if task_data else None
             scale = task_data.get("scale") if task_data else None
-            if not filename:
+            if not filename or scale is None:
                 missing.append(guid)
                 continue
 
-            task_files.append((guid, filename))
+            task_files.append((guid, filename, int(scale)))
 
-        files_to_download, missing_files = await asyncio.to_thread(_existing_result_files, task_files, scale)
+        files_to_download, missing_files = await asyncio.to_thread(_existing_result_files, task_files)
         missing.extend(missing_files)
 
         if missing:
