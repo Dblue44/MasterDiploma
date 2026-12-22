@@ -1,0 +1,15 @@
+model_repository: /workspace/model_repository
+profile_models: image_scale_l_x2
+output_model_repository_path: /workspace/ma_results
+override_output_model_repository: true
+
+constraints:
+  perf_latency_p99:
+    max: 10000000
+
+perf_analyzer_flags:
+  measurement-mode: count_windows
+  measurement-interval: 10000
+  input-data: "zero"
+  concurrency-range: 1,2,4,8
+  shape: "x:3,256,256"

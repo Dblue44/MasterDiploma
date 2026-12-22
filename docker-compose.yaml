@@ -2,7 +2,7 @@ version: '3.8'
 
 services:
   backend:
-    image: dstakheev/master_app:1.5
+    image: dstakheev/master_app:1.6
     ports:
       - "8081:8081"
     env_file:
@@ -38,7 +38,7 @@ services:
 
   triton:
     image: nvcr.io/nvidia/tritonserver:25.05-py3
-    container_name: triton_server
+    container_name: triton
     ports:
       - "8100:8000" #HTTP
       - "8101:8001" #GRPC
@@ -51,14 +51,14 @@ services:
               count: 1
               capabilities: [ gpu ]
     tmpfs:
-      - /dev/shm:size=4g
+      - /dev/shm:size=8g
     volumes:
       - ./model_repository:/models
       - ./models_cache:/models_cache
     command: [
       "tritonserver",
       "--model-repository=/models",
-      "--log-verbose=0",
+      "--log-verbose=1",
       "--backend-config=onnxruntime,default-max-batch-size=1"
     ]
     healthcheck:
